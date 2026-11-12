@@ -4,6 +4,7 @@ Training entry point for H-LAJEPA.
 Usage:
     python scripts/train.py --config configs/base.yaml
     python scripts/train.py --config configs/base.yaml training.batch_size=128
+    python scripts/train.py --config configs/base.yaml --resume /path/to/step_0032000.pt
 """
 
 import os
@@ -52,9 +53,29 @@ def cosine_lr_schedule(step: int, cfg) -> float:
     return 0.5 * (1 + math.cos(math.pi * progress))
 
 
+# ── Checkpoint helpers ───────────────────────────────────────────────────────
+
+def load_checkpoint(path: str, model: nn.Module, optimizer, device) -> int:
+    console.log(f"Resuming from checkpoint: {path}")
+    ckpt = torch.load(path, map_location=device)
+    model.load_state_dict(ckpt["model"])
+    optimizer.load_state_dict(ckpt["optimizer"])
+    step = ckpt["step"] + 1
+    console.log(f"Resumed at step {step}")
+    return step
+
+
+def keep_last_n_checkpoints(ckpt_dir: Path, n: int = 3):
+    """Delete old checkpoints, keeping only the most recent n."""
+    ckpts = sorted(ckpt_dir.glob("step_*.pt"))
+    for old in ckpts[:-n]:
+        old.unlink()
+        console.log(f"Deleted old checkpoint: {old.name}")
+
+
 # ── Main training loop ───────────────────────────────────────────────────────
 
-def train(cfg):
+def train(cfg, resume: str = None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     console.log(f"Device: {device}")
 
@@ -78,11 +99,20 @@ def train(cfg):
         optimizer, lr_lambda=lambda s: cosine_lr_schedule(s, cfg)
     )
 
+    # ── Resume ───────────────────────────────────────────────────────────────
+    start_step = 0
+    if resume:
+        start_step = load_checkpoint(resume, model, optimizer, device)
+        # Fast-forward scheduler to match resumed step
+        for _ in range(start_step):
+            scheduler.step()
+
     # ── W&B ──────────────────────────────────────────────────────────────────
     wandb.init(
         project=cfg.logging.project,
         name=cfg.logging.run_name,
         config=OmegaConf.to_container(cfg, resolve=True),
+        resume="allow",
     )
 
     # ── Checkpointing ────────────────────────────────────────────────────────
@@ -90,12 +120,13 @@ def train(cfg):
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Training ─────────────────────────────────────────────────────────────
-    step = 0
+    step = start_step
     model.train()
 
     with Progress(SpinnerColumn(), *Progress.get_default_columns(),
                   TimeElapsedColumn()) as progress:
-        task = progress.add_task("Training", total=cfg.training.max_steps)
+        task = progress.add_task("Training", total=cfg.training.max_steps,
+                                 completed=start_step)
 
         while step < cfg.training.max_steps:
             for batch in train_loader:
@@ -138,7 +169,7 @@ def train(cfg):
                     )
 
                 # ── Checkpoint ───────────────────────────────────────────────
-                if step % cfg.logging.ckpt_every == 0 and step > 0:
+                if step % cfg.logging.ckpt_every == 0 and step > start_step:
                     ckpt_path = ckpt_dir / f"step_{step:07d}.pt"
                     torch.save({
                         "step": step,
@@ -147,6 +178,7 @@ def train(cfg):
                         "cfg": OmegaConf.to_container(cfg),
                     }, ckpt_path)
                     console.log(f"Saved checkpoint: {ckpt_path}")
+                    keep_last_n_checkpoints(ckpt_dir, n=3)
 
                 step += 1
                 progress.advance(task)
@@ -160,6 +192,8 @@ def train(cfg):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/base.yaml")
+    parser.add_argument("--resume", default=None,
+                        help="Path to checkpoint .pt file to resume from")
     args, overrides = parser.parse_known_args()
 
     cfg = OmegaConf.load(args.config)
@@ -167,7 +201,7 @@ def main():
         cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(overrides))
 
     console.log(OmegaConf.to_yaml(cfg))
-    train(cfg)
+    train(cfg, resume=args.resume)
 
 
 if __name__ == "__main__":

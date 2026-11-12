@@ -39,7 +39,7 @@ high_level_predictor:
   hidden_dim: 512
   num_layers: 4
   num_heads: 8
-  segment_len: 16               # frames per segment
+  segment_len: 8                # frames per segment (needs < num_frames to activate)
   dropout: 0.1
 
 training:

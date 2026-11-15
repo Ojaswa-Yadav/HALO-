@@ -1,5 +1,5 @@
 """
-Vector Quantizer with EMA codebook updates.
+Vector Quantizer with EMA codebook updates + codebook reset.
 Straight-through estimator for gradients.
 
 Input:  continuous vector z  (..., D)
@@ -21,6 +21,8 @@ class VectorQuantizer(nn.Module):
         self.commitment_cost = cfg.vq.commitment_cost
         self.use_ema = cfg.vq.ema_update
         self.decay = cfg.vq.ema_decay
+        # reset any code whose EMA cluster size drops below this threshold
+        self.reset_threshold = cfg.vq.get("reset_threshold", 1.0)
 
         # codebook embeddings
         embed = torch.randn(K, D)
@@ -55,11 +57,11 @@ class VectorQuantizer(nn.Module):
 
         if self.training and self.use_ema:
             self._ema_update(flat, indices)
+            self._reset_dead_codes(flat)
 
         # commitment loss: push encoder output towards codebook
         loss = self.commitment_cost * F.mse_loss(z_q_flat.detach(), flat)
         if not self.use_ema:
-            # also update codebook (non-EMA path)
             loss = loss + F.mse_loss(z_q_flat, flat.detach())
 
         # straight-through: copy gradients from z_q back to z
@@ -80,14 +82,28 @@ class VectorQuantizer(nn.Module):
             self.ema_embed_sum * self.decay
             + (1 - self.decay) * one_hot.t() @ flat
         )
-        # Laplace smoothing to avoid dead codes
         n = self.ema_cluster_size.sum()
         smoothed = (self.ema_cluster_size + 1e-5) / (n + self.K * 1e-5) * n
         self.embed = self.ema_embed_sum / smoothed.unsqueeze(1)
+
+    @torch.no_grad()
+    def _reset_dead_codes(self, flat: torch.Tensor):
+        """Reinitialize dead codes (unused for a while) to random encoder outputs."""
+        dead = self.ema_cluster_size < self.reset_threshold   # (K,) bool
+        n_dead = dead.sum().item()
+        if n_dead == 0:
+            return
+        # sample n_dead random vectors from current batch as new code values
+        n_flat = flat.shape[0]
+        perm = torch.randperm(n_flat, device=flat.device)[:n_dead]
+        new_codes = flat[perm].float()
+        self.embed[dead] = new_codes
+        self.ema_embed_sum[dead] = new_codes
+        self.ema_cluster_size[dead] = self.reset_threshold
 
     @property
     def codebook_utilization(self) -> float:
         """Fraction of codebook entries used in the last forward pass."""
         if self.use_ema:
-            return (self.ema_cluster_size > 1.0).float().mean().item()
+            return (self.ema_cluster_size > self.reset_threshold).float().mean().item()
         return 0.0

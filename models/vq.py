@@ -94,9 +94,10 @@ class VectorQuantizer(nn.Module):
         if n_dead == 0:
             return
         # sample n_dead random vectors from current batch as new code values
+        # use replacement if batch is smaller than number of dead codes
         n_flat = flat.shape[0]
-        perm = torch.randperm(n_flat, device=flat.device)[:n_dead]
-        new_codes = flat[perm].float()
+        idx = torch.randint(0, n_flat, (n_dead,), device=flat.device)
+        new_codes = flat[idx].float()
         self.embed[dead] = new_codes
         self.ema_embed_sum[dead] = new_codes
         self.ema_cluster_size[dead] = self.reset_threshold

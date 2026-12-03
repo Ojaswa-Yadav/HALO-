@@ -1,17 +1,15 @@
 """
 Frozen video encoder wrapper.
 
-Supports:
-  - V-JEPA ViT-B/16  (Meta, loaded from local checkpoint downloaded by setup script)
-  - DINOv2 ViT-B/14  (Meta, via torch.hub)
+Supported backbones:
+  - DINOv2 ViT-B/14  (Meta, via torch.hub) ← used in all training runs
   - VideoMAE ViT-B   (MCG-NJU, via HuggingFace)
 
-V-JEPA weights are NOT on HuggingFace — Meta releases them as raw .pth files.
-Download script: scripts/download_vjepa.sh
-Checkpoint path set in config: backbone.checkpoint_path
+NOTE: V-JEPA is NOT used. All training runs used DINOv2 ViT-B/14 with
+patch_size=14, producing 256 patch tokens per frame at 224px resolution.
 
 Output shape: (B, T, N, D)
-  B = batch, T = frames, N = num_patches (196 for ViT-B/16 @ 224px), D = 768
+  B = batch, T = frames, N = num_patches (256 for DINOv2 ViT-B/14 @ 224px), D = 768
 """
 
 import torch
@@ -32,12 +30,24 @@ class FrozenEncoder(nn.Module):
         name = self.cfg.backbone.name
 
         if name == "vjepa":
-            self.backbone = self._load_vjepa()
+            raise ValueError(
+                "V-JEPA backbone is not supported. "
+                "All training runs use DINOv2 (backbone.name: dinov2). "
+                "Update your config to use dinov2."
+            )
 
         elif name == "dinov2":
             self.backbone = torch.hub.load(
                 "facebookresearch/dinov2", "dinov2_vitb14"
             )
+            # Verify output shape matches config
+            expected_dim = self.cfg.backbone.feat_dim
+            actual_dim = self.backbone.embed_dim
+            if actual_dim != expected_dim:
+                raise RuntimeError(
+                    f"DINOv2 embed_dim={actual_dim} but config feat_dim={expected_dim}. "
+                    "Set backbone.feat_dim: 768 in your config."
+                )
 
         elif name == "videomae":
             from transformers import VideoMAEModel
@@ -45,61 +55,6 @@ class FrozenEncoder(nn.Module):
 
         else:
             raise ValueError(f"Unknown backbone: {name}")
-
-    def _load_vjepa(self):
-        """
-        Load V-JEPA ViT-B/16 encoder from Meta's official checkpoint.
-
-        Meta's V-JEPA checkpoint structure:
-          {
-            'encoder': { state_dict of ViT },
-            'predictor': { ... }   ← we ignore this
-          }
-
-        Checkpoint is downloaded by scripts/download_vjepa.sh to:
-          backbone.checkpoint_path (set in configs/base.yaml)
-        """
-        import timm
-
-        # Build ViT-B/16 with no head, return all patch tokens
-        model = timm.create_model(
-            "vit_base_patch16_224",
-            pretrained=False,       # we load weights manually below
-            num_classes=0,
-            global_pool="",
-        )
-
-        ckpt_path = self.cfg.backbone.get("checkpoint_path", "")
-
-        if ckpt_path and Path(ckpt_path).exists():
-            print(f"Loading V-JEPA weights from {ckpt_path}")
-            ckpt = torch.load(ckpt_path, map_location="cpu")
-
-            # Meta checkpoint may have 'encoder' or 'target_encoder' key
-            if "encoder" in ckpt:
-                state = ckpt["encoder"]
-            elif "target_encoder" in ckpt:
-                state = ckpt["target_encoder"]
-            else:
-                state = ckpt  # assume raw state dict
-
-            # strip any 'module.' prefix from DDP training
-            state = {k.replace("module.", ""): v for k, v in state.items()}
-
-            missing, unexpected = model.load_state_dict(state, strict=False)
-            if missing:
-                print(f"  Missing keys ({len(missing)}): {missing[:3]}...")
-            if unexpected:
-                print(f"  Unexpected keys ({len(unexpected)}): {unexpected[:3]}...")
-            print("V-JEPA weights loaded.")
-        else:
-            print(
-                "WARNING: V-JEPA checkpoint not found. "
-                "Run scripts/download_vjepa.sh first. "
-                "Using random weights for now (fine for smoke tests)."
-            )
-
-        return model
 
     def _freeze(self):
         for p in self.backbone.parameters():

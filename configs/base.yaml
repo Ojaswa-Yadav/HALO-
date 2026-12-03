@@ -18,9 +18,10 @@ data:
 vq:
   codebook_size: 512            # K — number of latent action codes
   code_dim: 256                 # codebook entry dimension (must match bottleneck_dim)
-  commitment_cost: 0.25
+  commitment_cost: 1.0          # applied ONCE inside VectorQuantizer — do not scale again
   ema_update: true              # use EMA codebook updates (more stable)
-  ema_decay: 0.99
+  ema_decay: 0.95               # faster adaptation (was 0.99, collapsed)
+  reset_threshold: 1.0          # revive codes with EMA cluster size below this
 
 action_inferrer:
   hidden_dim: 512
@@ -49,14 +50,16 @@ training:
   warmup_steps: 2000
   max_steps: 100000
   grad_clip: 1.0
+  min_lr_ratio: 0.01            # LR floor = min_lr_ratio * lr (never decays fully to 0)
   loss_weights:
     low_level: 1.0
     high_level: 0.5
-    vq_commit: 0.25
+    vq_commit: 1.0              # NOTE: commitment_cost is already in vq.py — keep this 1.0
 
 logging:
   project: latent-world-model
   run_name: base
   log_every: 50
   ckpt_every: 2000
+  val_every: 5000               # run held-out validation every N steps
   ckpt_dir: experiments/checkpoints

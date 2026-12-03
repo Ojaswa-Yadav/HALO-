@@ -2,6 +2,12 @@
 Vector Quantizer with EMA codebook updates + codebook reset.
 Straight-through estimator for gradients.
 
+Design notes:
+- commitment_cost lives here and is the ONLY place it's applied.
+  hlajepa.py should use loss_weights.vq_commit=1.0 so there's no double scaling.
+- EMA update is separated from forward() so hlajepa.py can aggregate assignments
+  from both the low-level and high-level branches before doing a single update.
+
 Input:  continuous vector z  (..., D)
 Output: quantized vector z_q (..., D), indices (...,), commitment loss scalar
 """
@@ -21,10 +27,8 @@ class VectorQuantizer(nn.Module):
         self.commitment_cost = cfg.vq.commitment_cost
         self.use_ema = cfg.vq.ema_update
         self.decay = cfg.vq.ema_decay
-        # reset any code whose EMA cluster size drops below this threshold
         self.reset_threshold = cfg.vq.get("reset_threshold", 1.0)
 
-        # codebook embeddings
         embed = torch.randn(K, D)
         nn.init.uniform_(embed, -1 / K, 1 / K)
 
@@ -35,14 +39,16 @@ class VectorQuantizer(nn.Module):
         else:
             self.embed = nn.Parameter(embed)
 
-    def forward(self, z: torch.Tensor):
+    def forward(self, z: torch.Tensor, update_codebook: bool = True):
         """
         Args:
             z: (..., D)  continuous bottleneck vector
+            update_codebook: if False, skip EMA update (use when aggregating
+                             across multiple branches before a single update)
         Returns:
             z_q:        (..., D)  quantized (straight-through on backward)
-            indices:    (...)    codebook indices
-            loss:       scalar   commitment + (optionally) codebook loss
+            indices:    (...,)   codebook indices
+            loss:       scalar   commitment loss only (no codebook loss here)
         """
         flat = z.reshape(-1, self.D)                          # (N, D)
 
@@ -55,16 +61,17 @@ class VectorQuantizer(nn.Module):
         indices = dist.argmin(1)                               # (N,)
         z_q_flat = self.embed[indices]                         # (N, D)
 
-        if self.training and self.use_ema:
-            self._ema_update(flat, indices)
+        if self.training and self.use_ema and update_codebook:
+            self.ema_update(flat, indices)
             self._reset_dead_codes(flat)
 
-        # commitment loss: push encoder output towards codebook
+        # commitment loss: push encoder outputs toward codebook entries
+        # NOTE: coefficient is applied once here — do NOT multiply again in hlajepa.py
         loss = self.commitment_cost * F.mse_loss(z_q_flat.detach(), flat)
         if not self.use_ema:
             loss = loss + F.mse_loss(z_q_flat, flat.detach())
 
-        # straight-through: copy gradients from z_q back to z
+        # straight-through estimator
         z_q = z_q_flat.reshape(z.shape)
         z_q = z + (z_q - z).detach()
 
@@ -72,7 +79,15 @@ class VectorQuantizer(nn.Module):
         return z_q, indices, loss
 
     @torch.no_grad()
-    def _ema_update(self, flat: torch.Tensor, indices: torch.Tensor):
+    def ema_update(self, flat: torch.Tensor, indices: torch.Tensor):
+        """
+        Perform one EMA update of the codebook.
+        Can be called externally (from hlajepa.py) after aggregating assignments
+        from multiple branches.
+
+        flat:    (N, D)  encoder outputs
+        indices: (N,)    corresponding codebook assignments
+        """
         one_hot = F.one_hot(indices, self.K).float()          # (N, K)
         self.ema_cluster_size = (
             self.ema_cluster_size * self.decay
@@ -88,15 +103,12 @@ class VectorQuantizer(nn.Module):
 
     @torch.no_grad()
     def _reset_dead_codes(self, flat: torch.Tensor):
-        """Reinitialize dead codes (unused for a while) to random encoder outputs."""
-        dead = self.ema_cluster_size < self.reset_threshold   # (K,) bool
+        """Reinitialize dead codes to random encoder outputs from current batch."""
+        dead = self.ema_cluster_size < self.reset_threshold
         n_dead = dead.sum().item()
         if n_dead == 0:
             return
-        # sample n_dead random vectors from current batch as new code values
-        # use replacement if batch is smaller than number of dead codes
-        n_flat = flat.shape[0]
-        idx = torch.randint(0, n_flat, (n_dead,), device=flat.device)
+        idx = torch.randint(0, flat.shape[0], (n_dead,), device=flat.device)
         new_codes = flat[idx].float()
         self.embed[dead] = new_codes
         self.ema_embed_sum[dead] = new_codes
@@ -104,7 +116,32 @@ class VectorQuantizer(nn.Module):
 
     @property
     def codebook_utilization(self) -> float:
-        """Fraction of codebook entries used in the last forward pass."""
+        """Rough proxy — use codebook_metrics() for accurate reporting."""
         if self.use_ema:
             return (self.ema_cluster_size > self.reset_threshold).float().mean().item()
         return 0.0
+
+
+def codebook_metrics(indices: torch.Tensor, codebook_size: int = 512) -> dict:
+    """
+    Compute accurate codebook usage metrics from a set of assigned indices.
+
+    Args:
+        indices: (N,) or (B, T) integer tensor of codebook assignments
+    Returns dict:
+        active_codes:  number of distinct codes used (int)
+        utilization:   active_codes / codebook_size  (float)
+        perplexity:    exp(entropy) — max=K (uniform), min=1 (collapsed)
+        counts:        (K,) assignment counts per code
+    """
+    flat = indices.flatten().long()
+    counts = torch.bincount(flat, minlength=codebook_size).float()
+    probs = counts / counts.sum().clamp_min(1)
+    active = (counts > 0).sum().item()
+    entropy = -(probs * probs.clamp_min(1e-12).log()).sum()
+    return {
+        "active_codes": active,
+        "utilization": active / codebook_size,
+        "perplexity": entropy.exp().item(),
+        "counts": counts,
+    }

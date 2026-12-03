@@ -3,7 +3,7 @@
 HALO is a research framework for learning latent world models from unlabeled video,
 without rewards, environment access, or action labels.
 
-It builds on a frozen video encoder (V-JEPA ViT-B/16) and learns to:
+It builds on a frozen image encoder (DINOv2 ViT-B/14, patch_size=14, 256 patches/frame @ 224px, feat_dim=768) and learns to:
 1. **Discover** discrete latent action codes from consecutive frame pairs
 2. **Predict** future frame representations conditioned on those codes (low level)
 3. **Predict** future segment representations at a coarser timescale (high level)
@@ -15,7 +15,7 @@ All prediction happens in latent space — no pixel decoder, no reconstruction l
 ## Architecture
 
 ```
-Frozen V-JEPA Encoder  (never updated)
+Frozen DINOv2 ViT-B/14 Encoder  (never updated, weights from torch.hub)
          │
          ▼
   Action Inferrer  ──→  VQ Codebook (K=512 discrete action codes)

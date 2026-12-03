@@ -8,6 +8,13 @@ Full forward pass:
   4. High-level prediction: s_t  + a_seg  → ŝ_{t+T}   (segment level)
   5. JEPA losses — no pixels, no decoder
 
+Design notes:
+- Both branches share the same VQ codebook.
+- Assignments from both branches are aggregated before a SINGLE EMA update,
+  so the codebook snapshot is consistent within a forward pass.
+- commitment_cost is applied inside VectorQuantizer; loss_weights.vq_commit
+  should be 1.0 to avoid double-scaling.
+
 forward() accepts either:
   - raw frames  (B, T, C, H, W)  → passes through frozen encoder
   - pre-encoded tokens (B, T, N, D)  → skips encoder (feature cache mode)
@@ -45,85 +52,88 @@ class HLAJEPA(nn.Module):
         w = cfg.training.loss_weights
         self.w_low    = w.low_level
         self.w_high   = w.high_level
+        # NOTE: vq_commit should be 1.0 in config — commitment_cost is already
+        # applied inside VectorQuantizer. This weight is for overall VQ loss scaling only.
         self.w_commit = w.vq_commit
 
     def _get_tokens(self, frames: torch.Tensor) -> torch.Tensor:
-        """
-        Accept either raw frames (B,T,C,H,W) or pre-encoded tokens (B,T,N,D).
-        Returns tokens (B, T, N, D).
-        """
         if frames.dim() == 5:
-            # raw video — run through frozen encoder
             with torch.no_grad():
                 return self.encoder(frames)
         elif frames.dim() == 4:
-            # pre-encoded features (B, T, N, D) — skip encoder
             return frames
         else:
             raise ValueError(f"Expected 4D or 5D input, got {frames.dim()}D")
 
     def forward(self, frames: torch.Tensor) -> HLAJEPAOutput:
-        """
-        Args:
-            frames: (B, T, C, H, W)  raw video  OR
-                    (B, T, N, D)     pre-encoded tokens from feature cache
-        Returns:
-            HLAJEPAOutput
-        """
         tokens = self._get_tokens(frames)   # (B, T, N, D)
         B, T, N, D = tokens.shape
         assert T >= 4, "Need at least 4 frames for hierarchical prediction"
 
-        # ── 1. Low-level: predict frame t+1 from frame t ─────────────────────
+        vq = self.action_inferrer.vq   # shared codebook
+
+        # ── 1. Low-level: assign codes WITHOUT updating codebook yet ─────────
         z_t   = tokens[:, :-1]              # (B, T-1, N, D)
         z_tp1 = tokens[:, 1:]               # (B, T-1, N, D)
 
-        # flatten time into batch for parallel inference
         z_t_flat   = rearrange(z_t,   "b t n d -> (b t) n d")
         z_tp1_flat = rearrange(z_tp1, "b t n d -> (b t) n d")
 
-        code, indices, vq_loss = self.action_inferrer(z_t_flat, z_tp1_flat)
-        # code: (B*(T-1), bottleneck_dim)
+        # update_codebook=False: skip EMA here, we'll do one aggregated update below
+        code_low, indices_low, vq_loss_low = self.action_inferrer(
+            z_t_flat, z_tp1_flat, update_codebook=False
+        )
 
-        pred_tp1 = self.low_predictor(z_t_flat, code)   # (B*(T-1), N, D)
+        pred_tp1 = self.low_predictor(z_t_flat, code_low)   # (B*(T-1), N, D)
         loss_low = F.mse_loss(pred_tp1, z_tp1_flat.detach())
 
-        # ── 2. High-level: predict next segment from current segment ──────────
+        # ── 2. High-level: assign codes WITHOUT updating codebook yet ─────────
         seg_len = self.cfg.high_level_predictor.segment_len
         n_segs  = T // seg_len
+        all_flat_high    = None
+        all_indices_high = None
+        vq_loss_high     = torch.tensor(0.0, device=tokens.device)
+        loss_high        = torch.tensor(0.0, device=tokens.device)
+
         if n_segs >= 2:
-            # pool frames + patches into segment vectors
-            seg_tokens = tokens[:, : n_segs * seg_len]   # (B, n_segs*L, N, D)
+            seg_tokens = tokens[:, : n_segs * seg_len]
             seg_tokens = rearrange(
                 seg_tokens, "b (s l) n d -> b s l n d", s=n_segs, l=seg_len
             )
             seg_repr = seg_tokens.mean(dim=(2, 3))        # (B, n_segs, D)
 
-            seg_t   = seg_repr[:, :-1]                    # (B, n_segs-1, D)
-            seg_tp1 = seg_repr[:, 1:]                     # (B, n_segs-1, D)
+            seg_t   = rearrange(seg_repr[:, :-1], "b s d -> (b s) d")
+            seg_tp1 = rearrange(seg_repr[:, 1:],  "b s d -> (b s) d")
 
-            # flatten segments into batch
-            seg_t_flat   = rearrange(seg_t,   "b s d -> (b s) d")
-            seg_tp1_flat = rearrange(seg_tp1, "b s d -> (b s) d")
-
-            # action inferrer expects (B, N, D) — treat segment as single "patch"
-            seg_code, _, seg_vq = self.action_inferrer(
-                seg_t_flat.unsqueeze(1),    # (B*s, 1, D)
-                seg_tp1_flat.unsqueeze(1),  # (B*s, 1, D)
+            code_seg, indices_seg, vq_loss_high = self.action_inferrer(
+                seg_t.unsqueeze(1),
+                seg_tp1.unsqueeze(1),
+                update_codebook=False,
             )
 
-            # high predictor expects (B, 1, D)
-            pred_seg = self.high_predictor(
-                seg_t_flat.unsqueeze(1), seg_code
-            )                                              # (B*s, 1, D)
-            loss_high = F.mse_loss(
-                pred_seg, seg_tp1_flat.unsqueeze(1).detach()
-            )
-            vq_loss = vq_loss + seg_vq
-        else:
-            loss_high = torch.tensor(0.0, device=tokens.device)
+            pred_seg = self.high_predictor(seg_t.unsqueeze(1), code_seg)
+            loss_high = F.mse_loss(pred_seg, seg_tp1.unsqueeze(1).detach())
 
-        # ── 3. Total loss ─────────────────────────────────────────────────────
+            all_flat_high    = self.action_inferrer._last_flat
+            all_indices_high = indices_seg.flatten()
+
+        # ── 3. Single aggregated EMA update ───────────────────────────────────
+        if self.training and vq.use_ema:
+            flat_low     = self.action_inferrer._last_flat_low
+            indices_low_ = indices_low.flatten()
+
+            if all_flat_high is not None:
+                all_flat    = torch.cat([flat_low, all_flat_high], dim=0)
+                all_indices = torch.cat([indices_low_, all_indices_high], dim=0)
+            else:
+                all_flat    = flat_low
+                all_indices = indices_low_
+
+            vq.ema_update(all_flat, all_indices)
+            vq._reset_dead_codes(all_flat)
+
+        # ── 4. Total loss ─────────────────────────────────────────────────────
+        vq_loss = vq_loss_low + vq_loss_high
         loss = (
             self.w_low    * loss_low
             + self.w_high   * loss_high
@@ -135,5 +145,5 @@ class HLAJEPA(nn.Module):
             loss_low=loss_low,
             loss_high=loss_high,
             loss_vq=vq_loss,
-            action_indices=indices.reshape(B, T - 1),
+            action_indices=indices_low.reshape(B, T - 1),
         )

@@ -25,6 +25,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from models import HLAJEPA
+from models.vq import codebook_metrics
 from data.ssv2 import SSv2Dataset
 
 console = Console()
@@ -45,12 +46,14 @@ def build_optimizer(model: nn.Module, cfg) -> torch.optim.Optimizer:
 
 
 def cosine_lr_schedule(step: int, cfg) -> float:
-    warmup = cfg.training.warmup_steps
-    total  = cfg.training.max_steps
+    warmup    = cfg.training.warmup_steps
+    total     = cfg.training.max_steps
+    min_ratio = cfg.training.get("min_lr_ratio", 0.01)
     if step < warmup:
         return step / max(1, warmup)
     progress = (step - warmup) / max(1, total - warmup)
-    return 0.5 * (1 + math.cos(math.pi * progress))
+    cosine = 0.5 * (1 + math.cos(math.pi * progress))
+    return min_ratio + (1 - min_ratio) * cosine
 
 
 # ── Checkpoint helpers ───────────────────────────────────────────────────────
@@ -73,6 +76,37 @@ def keep_last_n_checkpoints(ckpt_dir: Path, n: int = 3):
         console.log(f"Deleted old checkpoint: {old.name}")
 
 
+# ── Validation ───────────────────────────────────────────────────────────────
+
+@torch.no_grad()
+def run_validation(model, val_loader, device, cfg, max_batches: int = 100) -> dict:
+    """Run evaluation on held-out validation clips. No EMA updates."""
+    model.eval()
+    total = {"loss_total": 0.0, "loss_low": 0.0, "loss_high": 0.0, "loss_vq": 0.0}
+    all_indices = []
+    n = 0
+    for batch in val_loader:
+        if n >= max_batches:
+            break
+        frames = batch["frames"].to(device, non_blocking=True)
+        out = model(frames)
+        total["loss_total"] += out.loss.item()
+        total["loss_low"]   += out.loss_low.item()
+        total["loss_high"]  += out.loss_high.item()
+        total["loss_vq"]    += out.loss_vq.item()
+        all_indices.append(out.action_indices.cpu())
+        n += 1
+
+    for k in total:
+        total[k] /= max(n, 1)
+
+    metrics = codebook_metrics(torch.cat(all_indices), codebook_size=cfg.vq.codebook_size)
+    total["active_codes"] = metrics["active_codes"]
+    total["utilization"]  = metrics["utilization"]
+    total["perplexity"]   = metrics["perplexity"]
+    return total
+
+
 # ── Main training loop ───────────────────────────────────────────────────────
 
 def train(cfg, resume: str = None):
@@ -91,6 +125,15 @@ def train(cfg, resume: str = None):
         num_workers=cfg.data.num_workers,
         pin_memory=True,
         drop_last=True,
+    )
+    val_dataset = SSv2Dataset(cfg, split="validation")
+    val_loader  = DataLoader(
+        val_dataset,
+        batch_size=cfg.training.batch_size,
+        shuffle=False,
+        num_workers=cfg.data.num_workers,
+        pin_memory=True,
+        drop_last=False,
     )
 
     # ── Optimizer ────────────────────────────────────────────────────────────
@@ -149,15 +192,20 @@ def train(cfg, resume: str = None):
                 # ── Logging ──────────────────────────────────────────────────
                 if step % cfg.logging.log_every == 0:
                     lr = scheduler.get_last_lr()[0]
-                    util = model.action_inferrer.vq.codebook_utilization
+                    # Use proper batch-level codebook metrics (not EMA proxy)
+                    metrics = codebook_metrics(
+                        out.action_indices, codebook_size=cfg.vq.codebook_size
+                    )
                     log = {
-                        "loss/total":    out.loss.item(),
-                        "loss/low":      out.loss_low.item(),
-                        "loss/high":     out.loss_high.item(),
-                        "loss/vq":       out.loss_vq.item(),
-                        "vq/utilization": util,
-                        "lr":            lr,
-                        "step":          step,
+                        "loss/total":       out.loss.item(),
+                        "loss/low":         out.loss_low.item(),
+                        "loss/high":        out.loss_high.item(),
+                        "loss/vq":          out.loss_vq.item(),
+                        "vq/active_codes":  metrics["active_codes"],
+                        "vq/utilization":   metrics["utilization"],
+                        "vq/perplexity":    metrics["perplexity"],
+                        "lr":               lr,
+                        "step":             step,
                     }
                     wandb.log(log, step=step)
                     progress.print(
@@ -165,8 +213,26 @@ def train(cfg, resume: str = None):
                         f"loss={out.loss.item():.4f}  "
                         f"low={out.loss_low.item():.4f}  "
                         f"high={out.loss_high.item():.4f}  "
-                        f"vq_util={util:.2f}  lr={lr:.2e}"
+                        f"vq_active={metrics['active_codes']}  "
+                        f"vq_ppl={metrics['perplexity']:.1f}  lr={lr:.2e}"
                     )
+
+                # ── Validation ───────────────────────────────────────────────
+                val_every = cfg.logging.get("val_every", 5000)
+                if step % val_every == 0 and step > start_step:
+                    val_metrics = run_validation(model, val_loader, device, cfg,
+                                                 max_batches=100)
+                    wandb.log({f"val/{k}": v for k, v in val_metrics.items()},
+                              step=step)
+                    console.log(
+                        f"[cyan]VAL step {step}[/cyan]  "
+                        f"loss={val_metrics['loss_total']:.4f}  "
+                        f"low={val_metrics['loss_low']:.4f}  "
+                        f"high={val_metrics['loss_high']:.4f}  "
+                        f"vq_active={val_metrics['active_codes']}  "
+                        f"vq_ppl={val_metrics['perplexity']:.1f}"
+                    )
+                    model.train()
 
                 # ── Checkpoint ───────────────────────────────────────────────
                 if step % cfg.logging.ckpt_every == 0 and step > start_step:

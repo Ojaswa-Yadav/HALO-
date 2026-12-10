@@ -83,6 +83,8 @@ class HLAJEPA(nn.Module):
         code_low, indices_low, vq_loss_low = self.action_inferrer(
             z_t_flat, z_tp1_flat, update_codebook=False
         )
+        # cache low-level flat vectors BEFORE high-level call overwrites them
+        flat_low = self.action_inferrer._last_flat.clone()
 
         pred_tp1 = self.low_predictor(z_t_flat, code_low)   # (B*(T-1), N, D)
         loss_low = F.mse_loss(pred_tp1, z_tp1_flat.detach())
@@ -119,7 +121,6 @@ class HLAJEPA(nn.Module):
 
         # ── 3. Single aggregated EMA update ───────────────────────────────────
         if self.training and vq.use_ema:
-            flat_low     = self.action_inferrer._last_flat_low
             indices_low_ = indices_low.flatten()
 
             if all_flat_high is not None:
